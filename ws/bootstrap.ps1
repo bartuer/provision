@@ -20,7 +20,7 @@
               run is shown as `  init: ...` lines; real run -> `init.sh --apply`.  On failure the one-liner to
               re-run is this same bootstrap (everything is idempotent).
       LANEON  after INIT ok: bin/bench-ctxcore.sh --lane-on = officeagent-on only (kept when healthy; no bench, no Excel);
-              it writes `Host bench` -> officeagent-on :2222 (plan 14 H: dev = `Host devcontainer` :2223).
+              it writes `Host bench` -> officeagent-on :2223 (plan 14 H.7: dev = `Host devcontainer` :2222).
       WIN     after LANEON: the Windows half, install.ps1 from the distro (WebView2 149 + pin, Excel shim,
               WEF, ASR, ssh bench, docker shims, VM boot task).  WS_SKIP_WIN=1 skips.
       CLI     GHCP CLI window in officeagent-on (tmux main); officeagent-dev only if lane on is down.  WS_CLI=0 skips.
@@ -272,14 +272,23 @@ if ($haveWsl -and -not $have -and -not $Distro) {   # an existing default distro
                if ((DistroVer) -eq "ubuntu $WantVersion") { $have = $true } else { $script:D = $keep } }
 }
 if (-not $have) {
-    if (-not $Apply) { Emit 'WSL' "WOULD wsl --install -d $($script:D) --no-launch (WSL2; then maybe a Windows reboot)"; return (Done) }
+    # owner 12-05T17:29Z (c22 F.4 dry run 'WSL=WOULD wsl --install -d ws-f4'): "Why test such not exist ws-f4?" -- a
+    # WS_DISTRO name is not a catalog distro; it is a NEW instance of Ubuntu-26.04 registered under that name.
+    $named = ($script:D -ne $NewDistro)
+    if (-not $Apply) { if ($named) { Emit 'WSL' "WOULD create $($script:D) = a new $NewDistro instance (wsl --install --from-file <ubuntu-$WantVersion image> --name $($script:D); fallback wsl --import)"; return (Done) }
+                       Emit 'WSL' "WOULD wsl --install -d $($script:D) --no-launch (WSL2; then maybe a Windows reboot)"; return (Done) }
     if (-not $isAdmin) { Emit 'WSL' 'FAIL not admin: re-run from an elevated PowerShell'; return (Done) }
     Step "WSL: wsl --install -d $($script:D) --no-launch --web-download (WSL engine + distro, WSL2; wsl's own progress below)"
     Native 'wsl.exe' @('--version') | Out-Null; $engine = ($script:rc -eq 0)
     $cacheImg = Join-Path $env:LOCALAPPDATA ('ws-bootstrap\' + ($DistroImg -split '/')[-1])
     # engine there + Ubuntu-26.04: go straight to the cached/direct image (a re-run must not download it again via wsl.exe)
-    if (-not ($engine -and $script:D -eq "Ubuntu-$WantVersion")) {
-        Live 'wsl.exe' @('--install', '-d', $script:D, '--no-launch', '--web-download') -What "wsl --install -d $($script:D)" }
+    # a named instance (WS_DISTRO) never goes through `wsl --install -d <name>` (not in the catalog: it would fail);
+    # it needs the engine only, then the image below with --name.
+    if (-not $engine -or (-not $named -and $script:D -ne "Ubuntu-$WantVersion")) {
+        if ($named) { Live 'wsl.exe' @('--install', '--no-distribution', '--web-download') -What 'wsl --install --no-distribution (engine)'
+                      Native 'wsl.exe' @('--version') | Out-Null; $engine = ($script:rc -eq 0) }   # engine now there -> skip the msi fallback
+        else {
+        Live 'wsl.exe' @('--install', '-d', $script:D, '--no-launch', '--web-download') -What "wsl --install -d $($script:D)" } }
     # new laptop 2026-10-30: wsl --install --web-download -> 'Forbidden (403)' = its GitHub API release lookup (rate limit /
     # corp proxy), before AND after a reboot.  Fallback: the pinned WSL MSI by its plain release URL (no API), then the
     # distro again (wsl's own distro list is raw.githubusercontent, not the API).
@@ -291,12 +300,12 @@ if (-not $have) {
         catch { try { Invoke-WebRequest -UseBasicParsing $WslMsi -OutFile $msi } catch { Write-Host "  WSL: msi download failed: $($_.Exception.Message)" } }
         if (Test-Path $msi) { Live 'msiexec.exe' @('/i', $msi, '/qn', '/norestart') -What 'install wsl msi' -Timeout 900; Remove-Item $msi -ErrorAction SilentlyContinue
             if ($script:rc -eq 3010) { Emit 'WSL' 'REBOOT WSL engine installed, Windows asks for a reboot -- reboot, then run the same command again'; return (Done 'REBOOT_NEEDED') }
-            Live 'wsl.exe' @('--install', '-d', $script:D, '--no-launch') -What "wsl --install -d $($script:D) (after msi)" }
+            if (-not $named) { Live 'wsl.exe' @('--install', '-d', $script:D, '--no-launch') -What "wsl --install -d $($script:D) (after msi)" } }
     }
     # new laptop 10-30 (latest OS): still 403 after the msi = the distro fetch itself is blocked.  Fallback 2: the
     # distro image from releases.ubuntu.com (the Url+Sha256 of microsoft/WSL DistributionInfo.json), no GitHub at all,
     # then `wsl --install --from-file` (WSL >= 2.4.4), else `wsl --import` (init.sh creates INIT_USER itself).
-    if (-not (HaveDistro) -and $script:D -eq "Ubuntu-$WantVersion") {
+    if (-not (HaveDistro) -and ($named -or $script:D -eq "Ubuntu-$WantVersion")) {
         $img = $cacheImg; New-Item -ItemType Directory -Force (Split-Path $img) | Out-Null
         if ((Test-Path $img) -and ((Get-FileHash $img -Algorithm SHA256).Hash -eq $DistroSha)) { Step "WSL: $($script:D) image already downloaded ($img, sha256 ok) -- no download" }
         else { Remove-Item $img -ErrorAction SilentlyContinue
@@ -439,6 +448,9 @@ else {
 # msiexec REMOVE=ALL) uninstalls out-of-support Node (v18) from fleet boxes and laptops -- a v18 that is
 # present at bootstrap time is gone by stage 6 / the next day.  So: require major >= $NodeMin, pin a current
 # LTS (= the version the fleet was repaired to), and upgrade an older one in place (MSI major upgrade).
+# MEASURED 2026-11-09 (plan 26, cluster plan 159): a SECOND Intune remediation, "Node.js seek-delete v0.10.3",
+# deletes any UNMANAGED node.exe (portable zip in C:\tools) and preserves MSI/winget node here -> keep it
+# in $env:ProgramFiles\nodejs, MSI-registered; never a portable copy, never an L_/ADO_TOKEN_WINDOWS_NODE override.
 $NodeMin = 24
 $NodePin = 'https://nodejs.org/dist/v24.22.1/node-v24.22.1-x64.msi'
 $NodeExe = "$env:ProgramFiles\nodejs\node.exe"
@@ -967,8 +979,8 @@ if ($r -eq 'OK') {
         $line = (@(@($out) | Where-Object { $_ -match '^LANE-ON ' } | Select-Object -Last 1) -join '') -replace '^LANE-ON ', ''
         Emit 'LANEON' $(if ($line) { $line } else { "FAIL no LANE-ON line rc=$($script:rc)" })
     }
-    # WIN after LANE-ON (plan 14 H.3): install.ps1 SSH copies known_hosts.bench + probes `ssh bench` = officeagent-on :2222,
-    #   which only LANE-ON creates (install.sh's own stage 3 now writes `Host devcontainer` :2223 for officeagent-dev).
+    # WIN after LANE-ON (plan 14 H.3): install.ps1 SSH copies known_hosts.bench + probes `ssh bench` = officeagent-on :2223,
+    #   which only LANE-ON creates (install.sh's own stage 3 now writes `Host devcontainer` :2222 for officeagent-dev).
     WinTier
     OpenCli -Final
     if ($script:cliOpened) {

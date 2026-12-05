@@ -5,13 +5,15 @@
 # Steps: ROOT, OS (ubuntu 26.04), WS (refuse a foreign /workspace -- checked first, before anything changes), APT (git git-lfs
 #   docker.io ca-certificates curl jq), DOCKERD (systemd -> enable --now; WSL without systemd -> [boot]
 #   systemd=true in /etc/wsl.conf + RESTART NEEDED, never restarts itself), GCM (git credential.helper ->
-#   the Windows Git Credential Manager under /mnt/c, so ADO auth pops on Windows), LFS (git lfs install),
+#   the Windows Git Credential Manager under /mnt/c, so ADO auth pops on Windows), ACCESS (git ls-remote of every repo
+#   the clone needs: no access -> FAIL "no access to <org/project>: ask <owner>" before any clone), LFS (git lfs install),
 #   CLONE (cd / && git clone $WS_URL workspace + submodule ssg_agent + git lfs pull; INIT_SUBMODULES=1 = every
-#   submodule, shallow single-branch -- build boxes only), INSTALL (./install.sh).
+#   submodule, shallow single-branch -- build boxes only), CHATHOOK (plan 28 F.1: the chathook submodule at origin/master,
+#   same GCM auth -- the Teams/pool stages 11/12 run from it), INSTALL (./install.sh).
 # Last line RESULT=OK|PLAN|RESTART_NEEDED|REFUSED|FAIL.  rc: 0 OK/PLAN/RESTART_NEEDED, 1 FAIL, 2 REFUSED, 64 usage.
 # Env: WS_URL, INIT_ANY_OS=1, WS_DIR (/workspace), INIT_APPLY=1, INIT_SKIP_INSTALL=1, INIT_SKIP_SUBMODULES=1,
 #      INIT_SUBMODULES=1 (all submodules), INIT_SKIP_LFS=1,
-#      INIT_GCM (explicit helper exe), INIT_MNT (/mnt/c).
+#      INIT_GCM (explicit helper exe), INIT_MNT (/mnt/c), WS_OWNER (who grants access; default "your workspace admin").
 # Idempotent: a 2nd --apply on a done box prints no `did` line.
 set -u
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
@@ -324,6 +326,33 @@ else
   fi
 fi
 
+# ACCESS (cluster 178 F.50, owner 11-25): an attendee with no project in MSRADKI ran the bootstrap and it died with a
+# git 401 deep in CLONE.  Before the clone, one `git ls-remote` per repo the clone needs (the workspace + ssg_agent;
+# build boxes with INIT_SUBMODULES=1 have access by definition): a refusal stops here with WHO to ask.  The same GCM
+# helper as the clone; no timeout (an answered 401/404 is < 1 s; the first GCM sign-in window may take longer).
+WS_OWNER="${WS_OWNER:-your workspace admin}"   # plan 28 A.2 R-NOOWNER: set WS_OWNER=<email> to name a person
+SSG_URL="${SSG_URL:-https://dev.azure.com/MSRADKI/Excel/_git/SymbolicSkillGenerator}"
+CHHK_URL="${CHHK_URL:-https://dev.azure.com/ardincubation/Succinct/_git/chathook}"   # = .gitmodules submodule.chathook.url
+access_urls() { echo "$WS_URL"; [ "${INIT_SUBMODULES:-0}" = 1 ] || [ "${INIT_SKIP_SUBMODULES:-0}" = 1 ] || printf '%s\n' "$SSG_URL" "$CHHK_URL"; }
+orgproj() { printf '%s\n' "$1" | sed -n 's|^https://dev\.azure\.com/\([^/]*\)/\([^/]*\)/_git/.*|\1/\2|p'; }
+if [ "$ws_state" = clone ] || ! case "$WS_URL" in https://*) true;; *) false;; esac; then :
+elif ! command -v git >/dev/null 2>&1 || [ -z "$(git config --system --get credential.helper 2>/dev/null)" ]; then say ACCESS "WOULD git ls-remote $(access_urls | tr '\n' ' ')(after GCM)"
+else
+  t0=$(date +%s.%N); deny=""
+  for u in $(access_urls); do
+    e="$(GIT_TERMINAL_PROMPT=0 git ls-remote --heads "$u" 2>&1 >/dev/null)" && continue   # the GCM step's system helper
+    if grep -qiE 'Authentication failed|TF400813|TF401019|TF401444|403|401|not authorized|does not exist|not found|could not read Username' <<<"$e"; then deny="$deny $u"
+    else say ACCESS "WARN $u: $(head -1 <<<"$e") (not an access refusal -- the clone will tell)"; fi
+  done
+  dt=$(awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN{printf "%.1f", b-a}')
+  if [ -n "$deny" ]; then
+    op="$(for u in $deny; do orgproj "$u"; done | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    bad ACCESS "no access to ${op:-$deny}: ask $WS_OWNER to add you to its Readers (owner: cluster bin/ado-grant-reader.sh <your email>), then run this again (${dt} s; refused:$deny)"
+    finish
+  fi
+  say ACCESS "ok $(access_urls | wc -l) repo(s) readable (${dt} s)"
+fi
+
 # NODE: Windows node.exe -- install.sh stage 6 (tserver) mints the ADO token by running the WAM broker under
 # WINDOWS node at "$MNT/Program Files/nodejs/node.exe" (ado-token.mjs).  The bootstrap installs it (v24 LTS;
 # v18 is EOL and corp IT's MDEE-NodeJSEOL cleanup uninstalls it later) and passes INIT_NODE_WIN; here we prove
@@ -498,7 +527,9 @@ oa_pull_bg() { [ "${INIT_SKIP_LFS:-0}" = 1 ] || (cd "$WS_DIR" && ./install.sh --
 sub_missing() {
   [ "${INIT_SKIP_SUBMODULES:-0}" != 1 ] || return 1
   local st p; st="$(git -C "$WS_DIR" submodule status $(sub_paths) 2>/dev/null)"
-  grep -q '^-' <<<"$st" && return 0
+  for p in $(awk '/^-/ {print $2}' <<<"$st"); do   # update=none (chathook, plan 20) is a pin, never checked out
+    [ "$(git -C "$WS_DIR" config -f .gitmodules "submodule.$p.update" 2>/dev/null)" = none ] || return 0
+  done
   for p in $(awk '/^\+/ {print $2}' <<<"$st"); do
     [ -z "$(git -C "$WS_DIR/$p" status --porcelain --untracked-files=no 2>/dev/null)" ] && return 0
     echo "SUBMODULE: WARN $p has local edits and differs from its gitlink -- left alone" >&2
@@ -559,6 +590,24 @@ if [ "$ws_state" = clone ]; then
     act CLONE "git lfs pull (resume: $(lfs_missing | wc -l) LFS files not downloaded yet)" oa_wrap lfs_do || finish
   else say CLONE ok; fi
 else act CLONE "cd $(dirname "$WS_DIR") && git clone $WS_URL + $SUB_WHAT + git lfs pull (lfs.concurrenttransfers=$LFS_JOBS, ssg_agent in parallel)" clone_do || finish; fi
+
+# CHATHOOK (plan 28 F.1, owner 2026-12-05 "finish the one-click install"): D.2 on c22 pulled the chathook submodule by
+# hand.  .gitmodules keeps it update=none (plan 20: its gitlink is a pin the fleet never checks out), so a plain
+# `submodule update` skips it; here it is fetched ONCE with the same GCM helper as the clone, at origin/master (the
+# pool workers `git pull` it: the room gate refuses a checkout that is ahead/dirty, so it must track origin/master on a
+# branch, not a detached gitlink).  submodule.chathook.ignore=all (.git/config only): the moving checkout never makes
+# the superproject "dirty" for UPDATE's stash.  Populated = left alone (the workers keep it current).
+chhk_ok() { [ -f "$WS_DIR/chathook/package.json" ] && git -C "$WS_DIR/chathook" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; }
+chhk_do() {
+  GIT_TERMINAL_PROMPT=0 git -C "$WS_DIR" -c submodule.chathook.update=checkout submodule update --init --remote --depth 1 chathook \
+    || { echo "CHATHOOK: git submodule update chathook failed ($CHHK_URL)"; return 1; }
+  git -C "$WS_DIR/chathook" checkout -q -B master --track origin/master || return 1
+  git -C "$WS_DIR" config submodule.chathook.ignore all
+  echo "CHATHOOK: $(git -C "$WS_DIR/chathook" log --oneline -1 | cut -c1-60)"
+}
+if [ "${INIT_SKIP_SUBMODULES:-0}" = 1 ]; then say CHATHOOK "skip (INIT_SKIP_SUBMODULES=1)"
+elif chhk_ok; then say CHATHOOK "ok $(git -C "$WS_DIR/chathook" rev-parse --short HEAD) on $(git -C "$WS_DIR/chathook" rev-parse --abbrev-ref '@{u}')"
+else act CHATHOOK "git submodule update --init --remote --depth 1 chathook (origin/master, branch master)" chhk_do || finish; fi
 
 # INSTALL
 if [ "${INIT_SKIP_INSTALL:-0}" = 1 ]; then say INSTALL "skip (INIT_SKIP_INSTALL=1)"
