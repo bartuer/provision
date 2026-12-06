@@ -131,8 +131,15 @@ if dns_ok; then say DNS ok; else act DNS "fix /etc/resolv.conf (current resolver
 # NET -- DNS ok but "Network is unreachable": apt picked an IPv6 address the distro has no route for
 # (NAT WSL / Global Secure Access give IPv4 only).  Probe both families; pin apt to IPv4 when v6 fails.
 net_probe() {   # $1 = -4|-6 ; 0 = an HTTP answer came back
-  if command -v curl >/dev/null 2>&1; then timeout 12 curl "$1" -sS -m 10 -o /dev/null http://archive.ubuntu.com/ubuntu/ 2>>/tmp/ws-net.err
-  else timeout 12 bash -c "exec 3<>/dev/tcp/archive.ubuntu.com/80" 2>>/tmp/ws-net.err; fi
+  # plan 28 F.4 (c22 ws-f4 12-06T02:06Z): ONE 10 s timeout through Global Secure Access failed the whole bootstrap
+  # (NET=FAIL) while the next 5 probes answered in < 1 s -> up to NET_TRIES (3) tries, 2 s apart, before giving up.
+  local i
+  for i in $(seq 1 "${NET_TRIES:-3}"); do
+    if command -v curl >/dev/null 2>&1; then timeout 12 curl "$1" -sS -m 10 -o /dev/null http://archive.ubuntu.com/ubuntu/ 2>>/tmp/ws-net.err && return 0
+    else timeout 12 bash -c "exec 3<>/dev/tcp/archive.ubuntu.com/80" 2>>/tmp/ws-net.err && return 0; fi
+    [ "$i" -lt "${NET_TRIES:-3}" ] && sleep "${NET_GAP_S:-2}"
+  done
+  return 1
 }
 net_do() {
   printf 'Acquire::ForceIPv4 "true";\n' > /etc/apt/apt.conf.d/99ws-ipv4
