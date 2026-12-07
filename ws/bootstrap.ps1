@@ -27,6 +27,8 @@
       FIELDLINK bin/field-link.sh: Teams listener unit installed/refreshed + restarted (wakes the CLI's tmux main).
       BENCH   only with WS_BENCH=1 (default: bench inside the GHCP CLI) -- after the CLI: install.sh 10 = bin/bench-ctxcore.sh --fix --make-lane-on (WS_KEEP_ON=1: never
               recreates the CLI's container), then its --check clean.  WS_SKIP_BENCH=1 skips.
+      FINISH  after SMOKE (plan 30 C.2/C.3): a tab with `cli chathooks` (the pool grid) + bin/finish-demo.sh types the
+              two default demos (07 svb, 06 jev) into the field CLI.  Nothing is torn down.  WS_DEMO=0 skips.
       SMOKE   after CLI (BENCH ok): bin/smoke-addup.sh = one ssg turn via wserver -- new sheet Numbers 1..10,
               A11 = SUM = 55; the Excel window stays open.  WS_SMOKE=0 skips.
     A distro restart (init.sh says RESTART_NEEDED: systemd was just enabled) is a separate gate
@@ -1000,6 +1002,19 @@ if ($r -eq 'OK') {
         $line = (@(@($out) | Where-Object { $_ -match '^SMOKE ' } | Select-Object -Last 1) -join '') -replace '^SMOKE ', ''
         if (-not $line) { $line = "FAIL no SMOKE line rc=$($script:rc)" }
         if ($line -like 'ok*') { Emit 'SMOKE' $line } else { Emit 'SMOKE' "$line (re-run: wsl -u root, cd /workspace, bin/smoke-addup.sh)" }
+    }
+    # plan 30 C.2 + C.3 (owner 12-07T04:0xZ, translated from Chinese: "after the smoke stay in place for the user to try:
+    # pop up cli chathooks, the backend session pool control view, and automatically run at least two playbook demos").
+    # No teardown: a new terminal tab with the pool grid, then the two default demos typed into the field CLI.  WS_DEMO=0 skips.
+    if ($script:cliOpened -and $env:WS_DEMO -ne '0') {
+        $path = (Get-Command wsl.exe).Source
+        $grid = @('-d', $script:D, '-u', 'root', '--cd', '/workspace', '-e', 'bash', '-lc', 'cli chathooks || exec bash -i')
+        $wt = Get-Command wt.exe -ErrorAction SilentlyContinue
+        if ($wt -and $env:WS_WT -ne '0') { Start-Process -FilePath $wt.Source -ArgumentList ((@('-w', '0', 'new-tab', '--title', 'worker pool (cli chathooks)', $path) + $grid | ForEach-Object { Q $_ }) -join ' ') }
+        else { Start-Process -FilePath $path -ArgumentList (($grid | ForEach-Object { Q $_ }) -join ' ') }
+        $out = Native 'wsl.exe' @('-d', $script:D, '-u', 'root', '-e', 'bash', '-c', 'cd /workspace && bin/finish-demo.sh') -Timeout 120 -Tag 'finish'
+        $line = (@(@($out) | Where-Object { $_ -match '^FINISH ' } | Select-Object -Last 1) -join '') -replace '^FINISH ', ''
+        Emit 'FINISH' $(if ($line) { "$line -- the pool grid is open in its own tab; the demos report to your 48:notes" } else { "FAIL no FINISH line rc=$($script:rc)" })
     }
 }
 else {
